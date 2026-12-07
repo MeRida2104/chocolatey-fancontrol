@@ -7,8 +7,8 @@ if (-not (Get-OSArchitectureWidth 64) -or $env:chocolateyForceX86 -eq 'true') {
 $packageArgs = @{
   packageName    = $env:ChocolateyPackageName
   fileType       = 'exe'
-  url64bit       = 'https://github.com/Rem0o/FanControl.Releases/releases/download/V287/FanControl_287_net_10_0_Installer.exe'
-  checksum64     = 'f3abf93aa81d70db7b843daee339747f89c20b4c154bcd3cabbd815b70179469'
+  url64bit       = 'https://github.com/Rem0o/FanControl.Releases/releases/download/V288/FanControl_288_net_10_0_Installer.exe'
+  checksum64     = '47c56a82ae57fcfa99c3f6847755e69e00902912071a4996cd98b0731a34174c'
   checksumType64 = 'sha256'
 
   softwareName   = 'FanControl*'
