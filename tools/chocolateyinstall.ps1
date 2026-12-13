@@ -24,6 +24,13 @@ Install-ChocolateyPackage @packageArgs
 # marker left behind by an uninstall from starting it on some unrelated later install.
 $marker = Join-Path $env:TEMP 'fancontrol.wasrunning'
 if ((Test-Path $marker) -and (Get-Item $marker).LastWriteTime -gt (Get-Date).AddMinutes(-30)) {
+  # Get-/Start-ScheduledTask report a "1/1 completed" progress record. Chocolatey's host
+  # prints progress as "`rProgress: ..." padded to the window width and without a line
+  # break, so the next message would start in the last column of that line. The
+  # cmdlets are module functions and read $ProgressPreference from the global scope,
+  # not from this script's.
+  $progressPreferenceBefore = $global:ProgressPreference
+  $global:ProgressPreference = 'SilentlyContinue'
   try {
     # Prefer FanControl's own "start with Windows" task: it runs in the user's session
     # with the user's token, which a direct start from an elevated or SYSTEM choco would not.
@@ -47,6 +54,8 @@ if ((Test-Path $marker) -and (Get-Item $marker).LastWriteTime -gt (Get-Date).Add
     }
   } catch {
     Write-Warning "FanControl could not be restarted: $($_.Exception.Message)"
+  } finally {
+    $global:ProgressPreference = $progressPreferenceBefore
   }
 }
 Remove-Item $marker -Force -ErrorAction SilentlyContinue
