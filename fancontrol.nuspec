@@ -35,6 +35,14 @@ from custom curves.
 * **Plugin system** — extend sensor and control support via community plugins.
 * **Lightweight** — very low CPU and memory footprint.
 
+### Updates
+
+Update with `choco upgrade fancontrol`. The update function inside Fan Control keeps working:
+if it has already installed the same or a newer version, this package does **not** run the
+installer again, so an older package never downgrades your installation. A running Fan Control
+is closed for the upgrade and started again afterwards either way, even if the upgrade fails.
+To reinstall anyway (for example to repair it), use `choco install fancontrol --force`.
+
 ### Notes
 
 * This package downloads the official installer from the vendor's GitHub release page.
