@@ -1,5 +1,10 @@
 $ErrorActionPreference = 'Stop'
 
+# chocolateybeforemodify.ps1 also runs before an uninstall and leaves its restart marker
+# for chocolateyinstall.ps1, which an uninstall never runs. Left in place, it would start
+# FanControl on a fresh install within the next 30 minutes. Upgrades do not run this script.
+Remove-Item (Join-Path $env:TEMP 'fancontrol.wasrunning') -Force -ErrorAction SilentlyContinue
+
 # Chocolatey's auto uninstaller only runs if it recorded a registry snapshot at install
 # time, and it records none when an upgrade lands on an existing uninstall key. Without
 # this script, "choco uninstall" would then leave FanControl installed.

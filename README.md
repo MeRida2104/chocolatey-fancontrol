@@ -17,8 +17,9 @@ time and verifies its SHA256 checksum.
 | --- | --- |
 | `fancontrol.nuspec` | Package metadata |
 | `update.ps1` | AU (Chocolatey-AU) script that checks for a new upstream release and updates the checksum/URL/version automatically |
-| `tools/chocolateyinstall.ps1` | Downloads and silently runs the official installer |
+| `tools/chocolateyinstall.ps1` | Skips if the same or a newer Fan Control is already installed (e.g. by its in-app update), otherwise downloads and silently runs the official installer; restarts Fan Control if the upgrade stopped it, also when the upgrade fails |
 | `tools/chocolateybeforemodify.ps1` | Stops a running Fan Control before upgrade/uninstall |
+| `tools/chocolateyuninstall.ps1` | Runs Fan Control's own uninstaller silently and removes a leftover autostart task and the restart marker |
 | `icons/fancontrol.png` | Icon referenced by `iconUrl` via jsDelivr |
 | `test/New-SandboxConfig.ps1` | Generates a Windows Sandbox config for this checkout |
 | `test/Test-Package.ps1` | The actual install/uninstall test |
@@ -42,6 +43,35 @@ megabytes, something is being bundled that must not be.
 The install and uninstall lines above are the crude version. Use the sandbox described
 below instead: it asserts the outcome rather than leaving you to eyeball it, and it
 cannot wreck the machine you are working on.
+
+## Behaviour with the in-app updater
+
+Fan Control can update itself. Its updater runs the **same Inno Setup installer** this
+package uses (it detects the `unins*.exe` of an installed copy and runs the installer
+asset silently), so Chocolatey never learns about it and keeps the old version on
+record. Without a guard, the next `choco upgrade` would reinstall a version that is
+already there, or, if the package lags behind upstream while a version sits in
+moderation, install an older one over a newer one: Inno Setup does not refuse a
+downgrade by default.
+
+`chocolateyinstall.ps1` therefore reads the version of the installed `FanControl.exe`
+(from the uninstall entry's `InstallLocation` and the default
+`C:\Program Files (x86)\FanControl`) and compares only the major part with the
+package version: upstream versions are plain numbers (`V289` = package `289.0.0` =
+`FanControl.exe` `289.0.0.0`), and a package fix version such as `289.0.0.20261215`
+still counts as 289.
+
+- Same or newer major already installed: the installer is skipped, Chocolatey still
+  records the new package version.
+- `--force`: installs anyway, with a warning, e.g. to repair an installation.
+- Either way, a Fan Control that `chocolateybeforemodify.ps1` stopped for the upgrade is
+  started again, so the fans do not stay on BIOS defaults until the next logon. This
+  runs from a `finally` block, so it also happens when the upgrade fails (download error,
+  wrong checksum, installer error): Inno Setup rolls back an aborted install, and the
+  error itself still reaches Chocolatey.
+
+The target version comes from `$env:ChocolateyPackageVersion`, so `update.ps1` has
+nothing extra to maintain.
 
 ## Testing
 
@@ -69,11 +99,16 @@ The sandbox mounts the repository read-only at `C:\pkg` and runs the test on log
 in `<MappedFolders>`, so the config has to be written for wherever the repository sits.
 The generated `.wsb` is git-ignored.
 
+Each run writes its whole console output to `test\Test-Package.log` (overwritten on
+every run, git-ignored), so a result can be passed on without copying it from the
+window. If the test folder is read-only, as `C:\pkg` in the sandbox is, the log goes to
+`%TEMP%\Test-Package.log` instead; the test prints the path at the start and the end.
+
 ### What the test asserts
 
 **Phase 1** installs with `--ignore-dependencies`, exercising this package alone:
 
-- `choco install` succeeds and Fan Control lands in `C:\Program Files\FanControl`
+- `choco install` succeeds and Fan Control lands in `C:\Program Files (x86)\FanControl`
 - An uninstall entry is registered, so Chocolatey's auto-uninstaller has something to work with
 - The shipped build is still framework-dependent and still asks for
   `Microsoft.WindowsDesktop.App` — if upstream ever switches to a self-contained build,
@@ -83,6 +118,28 @@ The generated `.wsb` is git-ignored.
 - Uninstalling leaves neither the registry entry nor the program folder behind
 
 **Phase 2** repeats the install with dependencies, which is what a real user gets.
+
+**Phase 3** simulates Fan Control's in-app update. It builds a package of an older
+release (`-OldVersion`, default `288.0.0`, with `-OldUrl`/`-OldChecksum`) from this
+checkout's scripts, then:
+
+- installs that older package
+- runs the current upstream installer directly, like the in-app updater does;
+  `FanControl.exe` is now on the new version, Chocolatey still records the old one
+- `choco upgrade` to the current version skips the installer, records the new version
+  and restarts the Fan Control it stopped (new PID)
+- `choco upgrade --allow-downgrade` to the older package does not downgrade, and Fan
+  Control runs again afterwards
+- `choco install --force` of the older package does install it, which also shows that
+  the installer itself does not block downgrades
+- a normal upgrade from the older to the current version runs the installer again
+- an upgrade to a package with a higher version and a wrong checksum fails, yet Fan
+  Control runs again afterwards (new PID) and both the installed and the recorded
+  version stay as they were
+- uninstalling leaves neither the registry entry nor the program folder behind
+
+The skip checks match the messages written by `chocolateyinstall.ps1`; change both
+together.
 
 ### Known snag: exit code 1618
 

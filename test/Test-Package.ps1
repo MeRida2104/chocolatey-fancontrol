@@ -17,12 +17,34 @@
     Phase 2 performs the full install including dependencies, which is what a
     real user gets. Since the runtime dependency is required, failures here
     count as failures.
+
+    Phase 3 covers FanControl's in-app update, which runs the same installer
+    behind Chocolatey's back. It builds a package of an older version from
+    this checkout's scripts, installs it, runs the current upstream installer
+    directly and then asserts that the package skips the installer when the
+    same or a newer version is already there (and still restarts FanControl),
+    that --force installs anyway, and that a normal upgrade still installs.
+    Finally an upgrade to a package with a wrong checksum has to fail and
+    still leave FanControl running.
 .PARAMETER Source
     Folder containing the built .nupkg and the nuspec.
+.PARAMETER Retries
+    How often a failing choco call is retried.
+.PARAMETER OldVersion
+    Package version of the older release used in phase 3. Must be older than
+    the version in the nuspec.
+.PARAMETER OldUrl
+    Installer URL of that older release.
+.PARAMETER OldChecksum
+    SHA-256 of that installer.
 #>
 param(
     [string]$Source = 'C:\pkg',
-    [int]$Retries = 3
+    [int]$Retries = 3,
+    # Vorgaengerversion fuer Phase 3. Version, URL und SHA-256 muessen zusammengehoeren.
+    [string]$OldVersion  = '288.0.0',
+    [string]$OldUrl      = 'https://github.com/Rem0o/FanControl.Releases/releases/download/V288/FanControl_288_net_10_0_Installer.exe',
+    [string]$OldChecksum = '47c56a82ae57fcfa99c3f6847755e69e00902912071a4996cd98b0731a34174c'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +52,24 @@ $script:failed = 0
 $installDir = 'C:\Program Files (x86)\FanControl'
 $exePath    = Join-Path $installDir 'FanControl.exe'
 $rcPath     = Join-Path $installDir 'FanControl.runtimeconfig.json'
+$chocoLog   = 'C:\ProgramData\chocolatey\logs\chocolatey.log'
+
+# Protokoll des ganzen Laufs neben dem Skript, damit man es nicht aus der Konsole kopieren
+# muss. Wird bei jedem Lauf ueberschrieben. Ist der Ordner read-only (Windows Sandbox
+# mappt C:\pkg so), landet es in $env:TEMP.
+$transcriptPath = $null
+foreach ($dir in @($PSScriptRoot, $env:TEMP)) {
+    try {
+        $path = Join-Path $dir 'Test-Package.log'
+        # Start-Transcript meldet in PS 5.1 auch bei nicht beschreibbarem Ziel Erfolg.
+        [IO.File]::WriteAllText($path, '')
+        Start-Transcript -Path $path -Force -ErrorAction Stop | Out-Null
+        $transcriptPath = $path
+        break
+    } catch { }
+}
+if ($transcriptPath) { Write-Host "Protokoll: $transcriptPath" -ForegroundColor Yellow }
+else { Write-Host 'Protokoll konnte nicht angelegt werden.' -ForegroundColor Yellow }
 
 function Assert($label, [bool]$ok) {
     if ($ok) { Write-Host "  [ OK ] $label" -ForegroundColor Green }
@@ -64,14 +104,22 @@ function Wait-InstallerIdle([int]$StableSec = 20, [int]$TimeoutSec = 600) {
     }
 }
 
-# choco output goes to the host, so only the exit code lands on the pipeline.
-function Invoke-Choco([string[]]$ChocoArgs, [switch]$WaitFirst) {
-    for ($i = 1; $i -le $Retries; $i++) {
+# choco output goes to the host, so only the exit code lands on the pipeline. The
+# console output of the last call, including Write-Host from the package scripts, is
+# kept in $script:lastChocoOutput. Not chocolatey.log: its debug lines contain the
+# package scripts' source, so every message text in them would always match.
+# No 2>&1: with ErrorActionPreference Stop, Windows PowerShell 5.1 turns every
+# stderr line into a terminating error.
+# -Once: kein neuer Versuch, fuer Aufrufe, die fehlschlagen sollen.
+function Invoke-Choco([string[]]$ChocoArgs, [switch]$WaitFirst, [switch]$Once) {
+    $attempts = if ($Once) { 1 } else { $Retries }
+    for ($i = 1; $i -le $attempts; $i++) {
         if ($WaitFirst) { Wait-InstallerIdle | Out-Null }
-        & choco @ChocoArgs | Out-Host
+        & choco @ChocoArgs | Tee-Object -Variable chocoOut | Out-Host
         $code = $LASTEXITCODE
+        $script:lastChocoOutput = $chocoOut | Out-String
         if ($code -eq 0) { return 0 }
-        if ($i -lt $Retries) { Note "Versuch $i fehlgeschlagen (Exitcode $code), neuer Versuch in 45 s..."; Start-Sleep 45 }
+        if ($i -lt $attempts) { Note "Versuch $i fehlgeschlagen (Exitcode $code), neuer Versuch in 45 s..."; Start-Sleep 45 }
     }
     return $code
 }
@@ -84,8 +132,81 @@ function Get-UninstallEntry {
 }
 
 function Show-ChocoLogTail {
-    $log = 'C:\ProgramData\chocolatey\logs\chocolatey.log'
-    if (Test-Path $log) { Note 'Letzte Zeilen aus chocolatey.log:'; Get-Content $log -Tail 25 | ForEach-Object { "    $_" } }
+    if (Test-Path $chocoLog) { Note 'Letzte Zeilen aus chocolatey.log:'; Get-Content $chocoLog -Tail 25 | ForEach-Object { "    $_" } }
+}
+
+function Get-InstalledMajor {
+    if (Test-Path $exePath) { (Get-Item $exePath).VersionInfo.FileMajorPart } else { $null }
+}
+
+function Get-ChocoRecordedVersion {
+    $line = choco list --limit-output | Where-Object { $_ -like 'fancontrol|*' } | Select-Object -First 1
+    if ($line) { ($line -split '\|')[1] } else { $null }
+}
+
+function Wait-FanControl {
+    for ($i = 0; $i -lt 15 -and -not (Get-Process FanControl -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+    Get-Process FanControl -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+
+# URL und SHA-256 des Installers, den das aktuelle Paket laedt.
+function Get-CurrentInstaller {
+    $install = Get-Content (Join-Path $Source 'tools\chocolateyinstall.ps1') -Raw -Encoding UTF8
+    @{
+        Url  = [regex]::Match($install, "url64bit\s*=\s*'([^']+)'").Groups[1].Value
+        Hash = [regex]::Match($install, "checksum64\s*=\s*'([^']+)'").Groups[1].Value
+    }
+}
+
+# Gleiche Skripte, andere Version, URL und Pruefsumme. Der Quellordner ist in der Sandbox
+# read-only gemappt, daher wird in $env:TEMP\$Name gebaut.
+function New-TestPackage([string]$Name, [string]$Version, [string]$Url, [string]$Checksum) {
+    $dir = Join-Path $env:TEMP $Name
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    Copy-Item (Join-Path $Source 'fancontrol.nuspec') $dir
+    Copy-Item (Join-Path $Source 'tools') $dir -Recurse
+
+    # -Encoding UTF8 beim Lesen: die nuspec hat kein BOM, PS 5.1 laese sonst ANSI (Mojibake im Autorennamen).
+    $nuspecPath = Join-Path $dir 'fancontrol.nuspec'
+    $nuspec = Get-Content $nuspecPath -Raw -Encoding UTF8
+    $nuspec = $nuspec -replace '(?<=<version>)[^<]+', $Version
+    Set-Content $nuspecPath $nuspec -Encoding UTF8
+
+    $installPath = Join-Path $dir 'tools\chocolateyinstall.ps1'
+    $install = Get-Content $installPath -Raw -Encoding UTF8
+    $install = $install -replace "(?m)(?<=^\s*url64bit\s*=\s*')[^']+", $Url
+    $install = $install -replace "(?m)(?<=^\s*checksum64\s*=\s*')[^']+", $Checksum
+    Set-Content $installPath $install -Encoding UTF8
+
+    & choco pack $nuspecPath --output-directory $dir | Out-Host
+    if (-not (Test-Path (Join-Path $dir "fancontrol.$Version.nupkg"))) { throw "Testpaket $Version konnte nicht gebaut werden." }
+    return $dir
+}
+
+# Simuliert das In-App-Update: derselbe Installer, an Chocolatey vorbei. Der echte Updater nutzt
+# /SILENT /MERGETASKS="!desktopicon"; /VERYSILENT haelt den Test ohne Fenster.
+# FanControl beendet sich vor dem Update selbst. Laeuft es noch, sind seine Dateien gesperrt,
+# und mit /SUPPRESSMSGBOXES bricht Inno Setup mit Exitcode 5 ab.
+function Invoke-UpstreamInstaller {
+    Get-Process FanControl -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Seconds 2
+    $installer = Get-CurrentInstaller
+    $url  = $installer.Url
+    $hash = $installer.Hash
+    $file = Join-Path $env:TEMP 'fancontrol-upstream-installer.exe'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $pp = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'   # IWR-Fortschritt ist in PS 5.1 extrem langsam
+    try { Invoke-WebRequest -Uri $url -OutFile $file -UseBasicParsing } finally { $ProgressPreference = $pp }
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $hash) { throw "Checksumme des Upstream-Installers stimmt nicht: $url" }
+    $log  = Join-Path $env:TEMP 'fancontrol-upstream-installer.log'
+    $code = (Start-Process -FilePath $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=`"$log`"" -Wait -PassThru).ExitCode
+    if ($code -ne 0 -and (Test-Path $log)) {
+        Note "Letzte Zeilen aus $($log):"
+        # Out-Host, sonst landen die Zeilen im Rueckgabewert neben dem Exitcode.
+        Get-Content $log -Tail 15 | ForEach-Object { "    $_" } | Out-Host
+    }
+    $code
 }
 
 Step 'Chocolatey bereitstellen'
@@ -174,7 +295,7 @@ Step 'PHASE 2 - Upgrade bei laufendem FanControl'
 # das FanControl beendet. Danach muss es wieder laufen, sonst bleiben die Luefter
 # bis zur naechsten Anmeldung ungesteuert.
 if (Test-Path $exePath) {
-    Start-Process -FilePath $exePath -WorkingDirectory $installDir
+    Start-Process -FilePath $exePath -ArgumentList '-m' -WorkingDirectory $installDir
     for ($i = 0; $i -lt 15 -and -not (Get-Process FanControl -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
     $before = Get-Process FanControl -ErrorAction SilentlyContinue
     Assert 'FanControl laeuft vor dem Upgrade' ($null -ne $before)
@@ -202,7 +323,102 @@ Assert 'Uninstall-Eintrag entfernt' ($null -eq (Get-UninstallEntry))
 Assert 'Programmordner entfernt' (-not (Test-Path $exePath))
 Assert 'Autostart-Aufgabe entfernt' ($null -eq (Get-ScheduledTask -TaskName 'FanControl' -ErrorAction SilentlyContinue))
 
+# ---------------------------------------------------------------- Phase 3 ---
+# Die .NET-Runtime ist aus Phase 2 noch installiert, daher reicht --ignore-dependencies.
+# Bei upgrade und install --force laeuft vorher chocolateybeforemodify.ps1 (beendet
+# FanControl, schreibt den Marker), bei install ohne vorhandenes Paket (3.1) nicht.
+# Die Asserts zum Ueberspringen haengen an den Meldungstexten von chocolateyinstall.ps1.
+# -Encoding UTF8: die nuspec hat kein BOM, PS 5.1 laese sie sonst als ANSI.
+$current      = ([xml](Get-Content (Join-Path $Source 'fancontrol.nuspec') -Raw -Encoding UTF8)).package.metadata.version
+$currentMajor = ([version]$current).Major
+$oldMajor     = ([version]$OldVersion).Major
+$skipPattern  = 'FanControl \d+ is already installed \(this package'
+
+Step "PHASE 3 - In-App-Update gegen Chocolatey (alt $OldVersion, aktuell $current)"
+$oldSource = New-TestPackage 'fancontrol-old' $OldVersion $OldUrl $OldChecksum
+
+Step "PHASE 3.1 - Aelteres Paket $OldVersion installieren"
+$code = Invoke-Choco @('install', 'fancontrol', "--version=$OldVersion", "--source=$oldSource", '--ignore-dependencies', '-y', '--no-progress') -WaitFirst
+Assert "choco install $OldVersion Exitcode 0" ($code -eq 0)
+Assert "FanControl.exe hat Version $oldMajor" ((Get-InstalledMajor) -eq $oldMajor)
+# Die Deinstallation in Phase 2 lief bei laufendem FanControl. Ihr Neustart-Marker darf
+# diese Neuinstallation nicht dazu bringen, FanControl zu starten.
+Assert 'Kein Neustart durch alten Marker der Deinstallation' ($script:lastChocoOutput -notmatch 'Restarting FanControl')
+
+Step 'PHASE 3.2 - In-App-Update simulieren (Upstream-Installer direkt)'
+$code = Invoke-UpstreamInstaller
+Assert "Upstream-Installer Exitcode 0 (war $code)" ($code -eq 0)
+Assert "FanControl.exe hat Version $currentMajor" ((Get-InstalledMajor) -eq $currentMajor)
+Assert "Chocolatey kennt weiter $OldVersion" ((Get-ChocoRecordedVersion) -eq $OldVersion)
+
+Step "PHASE 3.3 - Upgrade auf $current, gleiche Version schon installiert (muss ueberspringen)"
+Start-Process -FilePath $exePath -ArgumentList '-m' -WorkingDirectory $installDir
+$before = Wait-FanControl
+Assert 'FanControl laeuft vor dem Upgrade' ($null -ne $before)
+$code = Invoke-Choco @('upgrade', 'fancontrol', "--version=$current", "--source=$Source", '--ignore-dependencies', '-y', '--no-progress')
+Assert 'choco upgrade Exitcode 0' ($code -eq 0)
+Assert 'Installer uebersprungen' ($script:lastChocoOutput -match $skipPattern)
+Assert "FanControl.exe hat weiter Version $currentMajor" ((Get-InstalledMajor) -eq $currentMajor)
+Assert "Chocolatey kennt jetzt $current" ((Get-ChocoRecordedVersion) -eq $current)
+$after = Wait-FanControl
+Assert 'FanControl laeuft danach wieder' ($null -ne $after)
+if ($before -and $after) { Assert 'FanControl wurde neu gestartet (neue PID)' ($after.Id -ne $before.Id) }
+if ($after) {
+    # Das Fenster erscheint erst, wenn FanControl fertig geladen hat. MainWindowHandle
+    # ist 0, solange kein sichtbares Hauptfenster existiert (nur Tray-Symbol).
+    Start-Sleep -Seconds 10
+    $after.Refresh()
+    Assert 'FanControl ohne Fenster neu gestartet (nur Tray)' ($after.MainWindowHandle -eq [IntPtr]::Zero)
+}
+
+Step "PHASE 3.4 - Aelteres Paket $OldVersion ueber installiertes $currentMajor (darf nicht downgraden)"
+$code = Invoke-Choco @('upgrade', 'fancontrol', "--version=$OldVersion", '--allow-downgrade', "--source=$oldSource", '--ignore-dependencies', '-y', '--no-progress')
+Assert 'choco upgrade --allow-downgrade Exitcode 0' ($code -eq 0)
+Assert 'Installer uebersprungen (kein Downgrade)' ($script:lastChocoOutput -match 'does not downgrade')
+Assert "FanControl.exe hat weiter Version $currentMajor" ((Get-InstalledMajor) -eq $currentMajor)
+Assert 'FanControl laeuft danach wieder' ($null -ne (Wait-FanControl))
+
+Step "PHASE 3.5 - --force installiert $OldVersion trotzdem"
+$code = Invoke-Choco @('install', 'fancontrol', "--version=$OldVersion", '--force', "--source=$oldSource", '--ignore-dependencies', '-y', '--no-progress')
+Assert 'choco install --force Exitcode 0' ($code -eq 0)
+# Belegt nebenbei, dass der Installer selbst kein Downgrade verhindert.
+Assert "FanControl.exe hat jetzt Version $oldMajor" ((Get-InstalledMajor) -eq $oldMajor)
+
+Step "PHASE 3.6 - Normales Upgrade $OldVersion -> $current (Installer muss laufen)"
+$code = Invoke-Choco @('upgrade', 'fancontrol', "--version=$current", "--source=$Source", '--ignore-dependencies', '-y', '--no-progress')
+Assert 'choco upgrade Exitcode 0' ($code -eq 0)
+Assert 'Installer lief (nicht uebersprungen)' ($script:lastChocoOutput -notmatch $skipPattern)
+Assert "FanControl.exe hat Version $currentMajor" ((Get-InstalledMajor) -eq $currentMajor)
+
+# Ein Paket mit hoeherer Hauptnummer (sonst wuerde es uebersprungen) und falscher Pruefsumme.
+# beforemodify beendet FanControl, Install-ChocolateyPackage scheitert an der Pruefsumme.
+# FanControl muss trotzdem wieder laufen, sonst bleiben die Luefter auf BIOS-Standard.
+$brokenVersion = "$($currentMajor + 1).0.0"
+Step "PHASE 3.7 - Fehlschlagendes Upgrade auf $brokenVersion (falsche Pruefsumme)"
+$brokenSource = New-TestPackage 'fancontrol-broken' $brokenVersion (Get-CurrentInstaller).Url ('0' * 64)
+if (-not (Get-Process FanControl -ErrorAction SilentlyContinue)) { Start-Process -FilePath $exePath -ArgumentList '-m' -WorkingDirectory $installDir }
+$before = Wait-FanControl
+Assert 'FanControl laeuft vor dem Upgrade' ($null -ne $before)
+$code = Invoke-Choco @('upgrade', 'fancontrol', "--version=$brokenVersion", "--source=$brokenSource", '--ignore-dependencies', '-y', '--no-progress') -Once
+Assert "choco upgrade schlaegt fehl (Exitcode $code)" ($code -ne 0)
+Assert 'Neustart trotz Fehler ausgegeben' ($script:lastChocoOutput -match 'Restarting FanControl')
+$after = Wait-FanControl
+Assert 'FanControl laeuft danach wieder' ($null -ne $after)
+if ($before -and $after) { Assert 'FanControl wurde neu gestartet (neue PID)' ($after.Id -ne $before.Id) }
+Assert "FanControl.exe hat weiter Version $currentMajor" ((Get-InstalledMajor) -eq $currentMajor)
+Assert "Chocolatey kennt weiter $current" ((Get-ChocoRecordedVersion) -eq $current)
+
+Step 'PHASE 3 - Deinstallation'
+$code = Invoke-Choco @('uninstall', 'fancontrol', '-y', '--no-progress')
+Assert 'choco uninstall Exitcode 0' ($code -eq 0)
+Assert 'Uninstall-Eintrag entfernt' ($null -eq (Get-UninstallEntry))
+Assert 'Programmordner entfernt' (-not (Test-Path $exePath))
+
 Step 'Ergebnis'
 if ($script:failed -eq 0) { Write-Host 'ALLE PRUEFUNGEN BESTANDEN' -ForegroundColor Green }
 else { Write-Host "$($script:failed) PRUEFUNG(EN) FEHLGESCHLAGEN" -ForegroundColor Red }
+if ($transcriptPath) {
+    Write-Host "Protokoll: $transcriptPath" -ForegroundColor Yellow
+    Stop-Transcript | Out-Null
+}
 Write-Host "`nFenster bleibt offen. Sandbox schliessen verwirft alles."
