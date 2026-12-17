@@ -173,11 +173,26 @@ It then:
 
 1. runs `update.ps1` (new URL, checksum, version, release notes, `choco pack`),
 2. checks checksum, Authenticode signature (`CN=Rémi Mercier`) and that the installer is still Inno Setup,
-3. pushes the nupkg to the community repository,
-4. commits the changed files back to `main`.
+3. runs `test\Test-Package.ps1 -Quick` on the runner (see below),
+4. pushes the nupkg to the community repository,
+5. commits the changed files back to `main`.
 
-Any failing check stops the run before anything is published. The manual "Run workflow"
-has a *publish* checkbox; unchecked it is a dry run that only builds and verifies.
+Any failing check stops the run before anything is published; since nothing was
+committed, the next hourly run finds the release again and retries. The nupkg and the
+test log are attached to the run as an artifact, also when the test failed. The manual
+"Run workflow" has a *publish* checkbox; unchecked it is a dry run that only builds,
+verifies and tests. Manual runs also run the smoke test when there is no new release.
+
+The smoke test follows a real user's upgrade: it installs the package currently
+published on the community repository (with the .NET runtime), starts Fan Control,
+upgrades to the new package and asserts that the installer ran, that `FanControl.exe`
+carries the new major version (the skip logic depends on it), that Fan Control runs
+again with a new PID and that the runtime dependency still matches. Then it uninstalls.
+The phases of the full test cover this package's own scripts, which an automatic
+update does not change; run them in the VM after changing `tools\` or the nuspec. If
+the new version is already published (a dry run without a new release, or an earlier
+run that pushed but failed to commit), it reinstalls with `--force` instead of
+upgrading.
 
 It needs the API key from <https://community.chocolatey.org/account> as the repository
 secret `CHOCO_API_KEY` (*Settings → Secrets and variables → Actions*).

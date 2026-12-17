@@ -26,6 +26,18 @@
     that --force installs anyway, and that a normal upgrade still installs.
     Finally an upgrade to a package with a wrong checksum has to fail and
     still leave FanControl running.
+
+    -Quick runs none of the phases above. It is the smoke test the update
+    workflow runs on the GitHub runner before pushing a new upstream release:
+    it installs the package currently published on the community repository
+    (with its .NET runtime dependency), starts FanControl, upgrades to the
+    package in -Source and asserts that the installer ran, that FanControl.exe
+    carries the package's major version (the skip logic relies on that), that
+    FanControl runs again and that the runtime dependency still matches. Then
+    it uninstalls. Only the upstream release changes between automatic
+    updates, not the scripts, so this checks what a new release can break.
+
+    The script exits with 1 if any assertion failed.
 .PARAMETER Source
     Folder containing the built .nupkg and the nuspec.
 .PARAMETER Retries
@@ -37,9 +49,12 @@
     Installer URL of that older release.
 .PARAMETER OldChecksum
     SHA-256 of that installer.
+.PARAMETER Quick
+    Run only the upgrade smoke test from the published package (see above).
 #>
 param(
     [string]$Source = 'C:\pkg',
+    [switch]$Quick,
     [int]$Retries = 3,
     # Vorgaengerversion fuer Phase 3. Version, URL und SHA-256 muessen zusammengehoeren.
     [string]$OldVersion  = '288.0.0',
@@ -209,6 +224,62 @@ function Invoke-UpstreamInstaller {
     $code
 }
 
+# Regressionswaechter: verlangt der installierte Build noch die Runtime, die die nuspec deklariert?
+function Test-RuntimeDependency {
+    Step 'Regressionswaechter: Runtime-Abhaengigkeit noch korrekt?'
+    Assert 'FanControl.runtimeconfig.json vorhanden' (Test-Path $rcPath)
+    if (-not (Test-Path $rcPath)) { return }
+
+    $opts = (Get-Content $rcPath -Raw | ConvertFrom-Json).runtimeOptions
+    Note "tfm: $($opts.tfm)"
+
+    # Self-contained Builds fuehren "includedFrameworks", framework-abhaengige "framework(s)".
+    Assert 'Build ist framework-abhaengig (nicht self-contained)' ($null -eq $opts.includedFrameworks)
+    if ($opts.includedFrameworks) {
+        Note 'ACHTUNG: Upstream liefert die Runtime jetzt mit.'
+        Note '=> <dependency> aus fancontrol.nuspec ENTFERNEN, sonst zwingst du Nutzern 57 MB .NET auf.'
+    }
+
+    $fwList = if ($opts.framework) { @($opts.framework) } else { $opts.frameworks }
+    if (-not $fwList) { return }
+    foreach ($fwItem in $fwList) {
+        Note "benoetigt Framework: $($fwItem.name) $($fwItem.version)"
+    }
+
+    # Reine Informationsausgabe ohne Assert-Fehler
+    $isDesktop = $fwList.name -contains 'Microsoft.WindowsDesktop.App'
+    Note "WindowsDesktop Runtime angefordert: $isDesktop"
+
+    $fw = $fwList | Select-Object -First 1
+
+    # Gegenprobe: deckt die im nuspec deklarierte Abhaengigkeit diese Runtime ab?
+    $nuspec = Join-Path $Source 'fancontrol.nuspec'
+    if (-not (Test-Path $nuspec)) { Note "nuspec unter $nuspec nicht gefunden - Gegenprobe uebersprungen."; return }
+    $dep = ([xml](Get-Content $nuspec -Raw -Encoding UTF8)).package.metadata.dependencies.dependency |
+           Where-Object { $_.id -match 'desktopruntime' }
+    if ($dep) {
+        Note "nuspec deklariert: $($dep.id) $($dep.version)"
+        $needMajor = ([version]$fw.version).Major
+        $depMajor  = if ($dep.id -match 'dotnet-(\d+)\.') { [int]$Matches[1] } else { -1 }
+        Assert "nuspec-Abhaengigkeit passt zur benoetigten Runtime (major $needMajor)" ($depMajor -eq $needMajor)
+    } else {
+        Assert 'nuspec deklariert eine desktopruntime-Abhaengigkeit' $false
+    }
+}
+
+# Ergebnis ausgeben, Protokoll schliessen, mit 1 beenden, wenn etwas fehlschlug (fuer CI).
+function Complete-Test {
+    Step 'Ergebnis'
+    if ($script:failed -eq 0) { Write-Host 'ALLE PRUEFUNGEN BESTANDEN' -ForegroundColor Green }
+    else { Write-Host "$($script:failed) PRUEFUNG(EN) FEHLGESCHLAGEN" -ForegroundColor Red }
+    if ($transcriptPath) {
+        Write-Host "Protokoll: $transcriptPath" -ForegroundColor Yellow
+        Stop-Transcript | Out-Null
+    }
+    if (-not $Quick) { Write-Host "`nFenster bleibt offen. Sandbox schliessen verwirft alles." }
+    exit ([int]($script:failed -gt 0))
+}
+
 Step 'Chocolatey bereitstellen'
 if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
     Set-ExecutionPolicy Bypass -Scope Process -Force
@@ -217,6 +288,64 @@ if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
     $env:PATH += ";$env:ALLUSERSPROFILE\chocolatey\bin"
 }
 choco --version
+
+# Version des zu testenden Pakets. Die Asserts zum Ueberspringen haengen an den
+# Meldungstexten von chocolateyinstall.ps1.
+# -Encoding UTF8: die nuspec hat kein BOM, PS 5.1 laese sie sonst als ANSI.
+$current      = ([xml](Get-Content (Join-Path $Source 'fancontrol.nuspec') -Raw -Encoding UTF8)).package.metadata.version
+$currentMajor = ([version]$current).Major
+$skipPattern  = 'FanControl \d+ is already installed \(this package'
+
+# ------------------------------------------------------------------ Quick ---
+# Weg eines echten Nutzers bei einem automatischen Update: veroeffentlichtes Paket
+# installieren, FanControl laeuft, Upgrade auf das neue Paket aus $Source.
+if ($Quick) {
+    $community = 'https://community.chocolatey.org/api/v2/'
+
+    Step 'QUICK - Veroeffentlichtes Paket installieren (inkl. .NET-Runtime)'
+    $code = Invoke-Choco @('install', 'fancontrol', "--source=$community", '-y', '--no-progress') -WaitFirst
+    Assert 'choco install (veroeffentlicht) Exitcode 0' ($code -eq 0)
+    if ($code -ne 0) { Show-ChocoLogTail }
+    $published = Get-ChocoRecordedVersion
+    Note "Veroeffentlicht: $published, zu testen: $current"
+
+    Step "QUICK - Upgrade auf $current bei laufendem FanControl"
+    if (Test-Path $exePath) { Start-Process -FilePath $exePath -ArgumentList '-m' -WorkingDirectory $installDir }
+    $before = Wait-FanControl
+    Assert 'FanControl laeuft vor dem Upgrade' ($null -ne $before)
+
+    if ($published -and [version]$published -ge [version]$current) {
+        # Probelauf ohne neues Release, oder ein frueherer Lauf hat schon gepusht, aber nicht
+        # committet. Dann gibt es nichts zu aktualisieren: neu installieren, nur aus $Source,
+        # damit nicht das gleichnamige Paket der Community genommen wird.
+        Note "$current ist schon veroeffentlicht - install --force statt upgrade."
+        $code = Invoke-Choco @('install', 'fancontrol', "--version=$current", "--source=$Source", '--force', '-y', '--no-progress') -WaitFirst
+    } else {
+        # Community als zweite Quelle: aendert das neue Release die Runtime-Abhaengigkeit,
+        # muss sie von dort kommen, wie beim Nutzer.
+        $code = Invoke-Choco @('upgrade', 'fancontrol', "--version=$current", "--source=$Source;$community", '-y', '--no-progress') -WaitFirst
+    }
+    Assert 'choco Exitcode 0' ($code -eq 0)
+    if ($code -ne 0) { Show-ChocoLogTail }
+    Assert 'Installer lief (nicht uebersprungen)' ($script:lastChocoOutput -notmatch $skipPattern)
+    # Die Ueberspringen-Logik vergleicht diese Nummer mit der Paketversion. Aendert upstream
+    # das Versionsschema der EXE, schlaegt das hier fehl statt still bei den Nutzern.
+    Assert "FanControl.exe hat Version $currentMajor (gefunden: $(Get-InstalledMajor))" ((Get-InstalledMajor) -eq $currentMajor)
+    Assert "Chocolatey kennt jetzt $current" ((Get-ChocoRecordedVersion) -eq $current)
+    $after = Wait-FanControl
+    Assert 'FanControl laeuft danach wieder' ($null -ne $after)
+    if ($before -and $after) { Assert 'FanControl wurde neu gestartet (neue PID)' ($after.Id -ne $before.Id) }
+
+    Test-RuntimeDependency
+
+    Step 'QUICK - Deinstallation'
+    $code = Invoke-Choco @('uninstall', 'fancontrol', '-y', '--no-progress')
+    Assert 'choco uninstall Exitcode 0' ($code -eq 0)
+    Assert 'Uninstall-Eintrag entfernt' ($null -eq (Get-UninstallEntry))
+    Assert 'Programmordner entfernt' (-not (Test-Path $exePath))
+
+    Complete-Test
+}
 
 # ---------------------------------------------------------------- Phase 1 ---
 Step 'PHASE 1 - Paket isoliert, ohne Abhaengigkeit'
@@ -229,47 +358,7 @@ Assert 'Uninstall-Eintrag in der Registry vorhanden' ($null -ne $entry)
 if ($entry) { Note "-> $($entry.DisplayName)  |  $($entry.UninstallString)" }
 Assert 'FanControl.exe liegt in C:\Program Files (x86)\FanControl' (Test-Path $exePath)
 
-Step 'Regressionswaechter: Runtime-Abhaengigkeit noch korrekt?'
-Assert 'FanControl.runtimeconfig.json vorhanden' (Test-Path $rcPath)
-if (Test-Path $rcPath) {
-    $opts = (Get-Content $rcPath -Raw | ConvertFrom-Json).runtimeOptions
-    Note "tfm: $($opts.tfm)"
-
-    # Self-contained Builds fuehren "includedFrameworks", framework-abhaengige "framework(s)".
-    Assert 'Build ist framework-abhaengig (nicht self-contained)' ($null -eq $opts.includedFrameworks)
-    if ($opts.includedFrameworks) {
-        Note 'ACHTUNG: Upstream liefert die Runtime jetzt mit.'
-        Note '=> <dependency> aus fancontrol.nuspec ENTFERNEN, sonst zwingst du Nutzern 57 MB .NET auf.'
-    }
-
-    $fwList = if ($opts.framework) { @($opts.framework) } else { $opts.frameworks }
-    if ($fwList) {
-        foreach ($fwItem in $fwList) {
-            Note "benoetigt Framework: $($fwItem.name) $($fwItem.version)"
-        }
-
-        # Reine Informationsausgabe ohne Assert-Fehler
-        $isDesktop = $fwList.name -contains 'Microsoft.WindowsDesktop.App'
-        Note "WindowsDesktop Runtime angefordert: $isDesktop"
-
-        $fw = $fwList | Select-Object -First 1
-
-        # Gegenprobe: deckt die im nuspec deklarierte Abhaengigkeit diese Runtime ab?
-        $nuspec = Join-Path $Source 'fancontrol.nuspec'
-        if (Test-Path $nuspec) {
-            $dep = ([xml](Get-Content $nuspec -Raw)).package.metadata.dependencies.dependency |
-                   Where-Object { $_.id -match 'desktopruntime' }
-            if ($dep) {
-                Note "nuspec deklariert: $($dep.id) $($dep.version)"
-                $needMajor = ([version]$fw.version).Major
-                $depMajor  = if ($dep.id -match 'dotnet-(\d+)\.') { [int]$Matches[1] } else { -1 }
-                Assert "nuspec-Abhaengigkeit passt zur benoetigten Runtime (major $needMajor)" ($depMajor -eq $needMajor)
-            } else {
-                Assert 'nuspec deklariert eine desktopruntime-Abhaengigkeit' $false
-            }
-        } else { Note "nuspec unter $nuspec nicht gefunden - Gegenprobe uebersprungen." }
-    }
-}
+Test-RuntimeDependency
 
 Step 'PHASE 1 - Deinstallation'
 $code = Invoke-Choco @('uninstall', 'fancontrol', '-y', '--no-progress')
@@ -327,12 +416,7 @@ Assert 'Autostart-Aufgabe entfernt' ($null -eq (Get-ScheduledTask -TaskName 'Fan
 # Die .NET-Runtime ist aus Phase 2 noch installiert, daher reicht --ignore-dependencies.
 # Bei upgrade und install --force laeuft vorher chocolateybeforemodify.ps1 (beendet
 # FanControl, schreibt den Marker), bei install ohne vorhandenes Paket (3.1) nicht.
-# Die Asserts zum Ueberspringen haengen an den Meldungstexten von chocolateyinstall.ps1.
-# -Encoding UTF8: die nuspec hat kein BOM, PS 5.1 laese sie sonst als ANSI.
-$current      = ([xml](Get-Content (Join-Path $Source 'fancontrol.nuspec') -Raw -Encoding UTF8)).package.metadata.version
-$currentMajor = ([version]$current).Major
-$oldMajor     = ([version]$OldVersion).Major
-$skipPattern  = 'FanControl \d+ is already installed \(this package'
+$oldMajor = ([version]$OldVersion).Major
 
 Step "PHASE 3 - In-App-Update gegen Chocolatey (alt $OldVersion, aktuell $current)"
 $oldSource = New-TestPackage 'fancontrol-old' $OldVersion $OldUrl $OldChecksum
@@ -414,11 +498,4 @@ Assert 'choco uninstall Exitcode 0' ($code -eq 0)
 Assert 'Uninstall-Eintrag entfernt' ($null -eq (Get-UninstallEntry))
 Assert 'Programmordner entfernt' (-not (Test-Path $exePath))
 
-Step 'Ergebnis'
-if ($script:failed -eq 0) { Write-Host 'ALLE PRUEFUNGEN BESTANDEN' -ForegroundColor Green }
-else { Write-Host "$($script:failed) PRUEFUNG(EN) FEHLGESCHLAGEN" -ForegroundColor Red }
-if ($transcriptPath) {
-    Write-Host "Protokoll: $transcriptPath" -ForegroundColor Yellow
-    Stop-Transcript | Out-Null
-}
-Write-Host "`nFenster bleibt offen. Sandbox schliessen verwirft alles."
+Complete-Test

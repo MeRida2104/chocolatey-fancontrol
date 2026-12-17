@@ -3,8 +3,10 @@ name: Update package
 # Checks hourly for a new FanControl release. A quick Linux job compares the
 # latest upstream tag with the nuspec version; only if they differ does the
 # Windows job start, which updates the package (update.ps1 / Chocolatey-AU),
-# verifies the installer, pushes to the Chocolatey community repository and
-# commits the change back to main. Manual runs always go to the Windows job.
+# verifies the installer, runs a smoke test on the runner (upgrade from the
+# published package), pushes to the Chocolatey community repository and
+# commits the change back to main. Manual runs always go to the Windows job
+# and always run the smoke test, also without a new release.
 #
 # Requires the repository secret CHOCO_API_KEY.
 
@@ -114,6 +116,24 @@ jobs:
           }
           Write-Host "Found $($Matches[0])"
 
+      # The runner is a throwaway machine. Only the upstream release changes between
+      # automatic updates, not the scripts, so this checks what a release can break: the
+      # installer, FanControl.exe's version (the skip logic relies on it), the .NET runtime
+      # dependency and the restart. A failure stops the run before anything is published,
+      # and the hourly check tries again. Without a new release (manual run) there is no
+      # nupkg from update.ps1 yet.
+      - name: Smoke test (upgrade from the published package)
+        if: steps.au.outputs.updated == '1' || github.event_name == 'workflow_dispatch'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nupkg = "fancontrol.${{ steps.au.outputs.version }}.nupkg"
+          if (-not (Test-Path $nupkg)) {
+            choco pack fancontrol.nuspec
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\test\Test-Package.ps1 -Source $PWD.ProviderPath -Quick
+          exit $LASTEXITCODE
+
       - name: Push to Chocolatey
         if: steps.au.outputs.updated == '1' && env.PUBLISH == 'true'
         env:
@@ -143,9 +163,12 @@ jobs:
           git commit -m "Update FanControl package to $short" -m "Bump the package version and release notes to $short, and update the installer URL and SHA-256 checksum."
           git push
 
-      - name: Upload package
-        if: steps.au.outputs.updated == '1'
+      # Also after a failed smoke test, with its log.
+      - name: Upload package and test log
+        if: always() && steps.au.outcome == 'success' && (steps.au.outputs.updated == '1' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v5
         with:
           name: fancontrol-${{ steps.au.outputs.version }}
-          path: 'fancontrol/*.nupkg'
+          path: |
+            fancontrol/*.nupkg
+            fancontrol/test/Test-Package.log
