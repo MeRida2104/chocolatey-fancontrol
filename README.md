@@ -4,6 +4,10 @@ Chocolatey packaging for [Fan Control](https://getfancontrol.com/) by Rémi Merc
 
 Package on the community repository: <https://community.chocolatey.org/packages/fancontrol>
 
+```powershell
+choco install fancontrol
+```
+
 ## What this repository is
 
 This repository contains **only the packaging scripts**. It contains no Fan Control
