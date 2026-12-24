@@ -3,7 +3,7 @@
   <metadata>
     <!-- == PACKAGE SPECIFIC SECTION == -->
     <id>fancontrol</id>
-    <version>290.0.0</version>
+    <version>291.0.0</version>
     <owners>MeRida1</owners>
     <packageSourceUrl>https://github.com/MeRida2104/chocolatey-fancontrol</packageSourceUrl>
 
@@ -57,7 +57,7 @@ To reinstall anyway (for example to repair it), use `choco install fancontrol --
 
 None.
 ]]></description>
-    <releaseNotes>https://github.com/Rem0o/FanControl.Releases/releases/tag/V290</releaseNotes>
+    <releaseNotes>https://github.com/Rem0o/FanControl.Releases/releases/tag/V291</releaseNotes>
 
     <dependencies>
       <dependency id="dotnet-10.0-desktopruntime" version="10.0.0" />
